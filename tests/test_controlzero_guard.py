@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -474,3 +475,116 @@ async def test_settings_cannot_be_changed_after_start(cfg):
     assert czg.facts_for("stripe_refund_payment", {"amount": 6000}, cfg.security) == {
         "refund_ok": "yes"
     }
+
+
+# ── 8. Where the logs go, and the outcome record ─────────────────────────────
+
+
+def _outcomes() -> list[dict]:
+    import json
+
+    rows = []
+    for path in sorted(czg.log_dir().glob("outcomes-*.jsonl")):
+        rows += [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    return rows
+
+
+async def test_logs_go_to_olano_home_not_cwd(cfg, tmp_path):
+    from olano.config.home import get_olano_home
+
+    await call(cfg, "read_file", {"path": "a"})
+    await call(cfg, "sheets_delete_sheet", {"spreadsheet_id": "s", "sheet_name": "x"})
+    czg.reset_clients()
+    folder = get_olano_home() / "controlzero"
+    assert (folder / "audit.log").stat().st_size > 0
+    assert sum(p.stat().st_size for p in folder.glob("outcomes-*.jsonl")) > 0
+    assert not list(Path.cwd().glob("controlzero.log*"))  # nothing in the working folder
+
+
+async def test_outcomes_recorded_for_each_case(cfg, tmp_path):
+    await call(cfg, "read_file", {"path": "a"})
+    await call(cfg, "stripe_refund_payment", {"payment_intent_id": "pi", "amount": 0})
+    cfg.security.controlzero_mode = "watch"
+    await call(cfg, "sheets_delete_sheet", {"spreadsheet_id": "s", "sheet_name": "x"})
+    cfg.security.controlzero_mode = "enforce"
+    cfg.security.controlzero_policy_file = str(tmp_path / "missing.yaml")
+    await call(cfg, "read_file", {"path": "a"})
+
+    rows = _outcomes()
+    got = [(r["tool"], r["mode"], r["outcome"], r["rule"]) for r in rows]
+    assert got == [
+        ("read_file", "enforce", "allowed", "synthetic:NO_RULE_MATCH"),
+        ("stripe_refund_payment", "enforce", "blocked", "refund-block-rest"),
+        ("sheets_delete_sheet", "watch", "would_block", "no-sheet-tab-delete"),
+        ("read_file", "enforce", "error_blocked", None),
+    ]
+    assert all(r["agent"] == cfg.name for r in rows)
+    assert all(r["ts"].endswith("+00:00") for r in rows)
+    assert rows[1]["reason"].startswith("Refunds must be")
+
+
+async def test_outcome_record_failure_never_changes_the_decision(cfg, monkeypatch):
+    def broken(_days):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(czg, "_outcome_file", broken)
+    assert not blocked(await call(cfg, "read_file", {"path": "a"}))
+    assert blocked(
+        await call(cfg, "sheets_delete_sheet", {"spreadsheet_id": "s", "sheet_name": "x"})
+    )
+
+
+async def test_outcome_has_no_argument_values(cfg):
+    await call(cfg, "drive_share", {"file_id": "secret-file-id", "email": "ana@private.example"})
+    text = str(_outcomes())
+    assert "ana@private.example" not in text and "secret-file-id" not in text
+
+
+async def test_retention_and_compression_passed_to_control_zero(cfg, monkeypatch):
+    import controlzero
+
+    seen = {}
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+        def guard(self, *a, **k):
+            return SimpleNamespace(effect="allow", policy_id=None, reason="")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(controlzero, "Client", FakeClient)
+    cfg.security.controlzero_log_retention_days = 90
+    await call(cfg, "read_file", {"path": "a"})
+    assert seen["log_retention"] == "90 days"
+    assert seen["log_compression"] == "gz"
+    assert seen["log_path"].endswith("controlzero/audit.log")
+
+
+def test_retention_default_is_30_days(base_config):
+    assert base_config.security.controlzero_log_retention_days == 30
+
+
+async def test_outcomes_survive_logging_being_switched_off(cfg):
+    logging.disable(logging.CRITICAL)
+    try:
+        await call(cfg, "sheets_delete_sheet", {"spreadsheet_id": "s", "sheet_name": "x"})
+    finally:
+        logging.disable(logging.NOTSET)
+    assert [r["outcome"] for r in _outcomes()] == ["blocked"]
+
+
+def test_old_outcome_files_are_pruned(cfg):
+    from datetime import UTC, datetime, timedelta
+
+    folder = czg.log_dir()
+    today = datetime.now(UTC).date()
+    old = folder / f"outcomes-{(today - timedelta(days=30)).isoformat()}.jsonl"
+    recent = folder / f"outcomes-{(today - timedelta(days=29)).isoformat()}.jsonl"
+    other = folder / "outcomes-notes.jsonl"
+    for p in (old, recent, other):
+        p.write_text("{}\n")
+    czg.record_outcome(30, agent="a", tool="t", mode="enforce", outcome="allowed")
+    assert not old.exists() and recent.exists() and other.exists()

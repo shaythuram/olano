@@ -6,6 +6,10 @@ Checks every agent tool call against a Control Zero policy before it runs.
 - Runs from a local policy file (no Control Zero console needed).
 - ``watch`` mode logs what would be blocked; ``enforce`` mode blocks it.
 - Fails closed: if the check itself errors, the call is blocked in both modes.
+- Writes to ``<Olano home>/controlzero/``, which survives container restarts:
+  ``audit.log`` is Control Zero's own record of every decision, and
+  ``outcomes-<date>.jsonl`` records what actually happened to each call (allowed,
+  blocked, would_block in watch mode, error_blocked) with the agent's name.
 
 Argument checks (refund size, share target, permanent delete) are worked out
 here in plain Python and passed to Control Zero as simple labels in
@@ -15,10 +19,13 @@ agent cannot spoof a label by adding an arg with the same name.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import threading
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -26,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 TOOL_NAMESPACE = "olano"
 
-_clients: dict[str, Any] = {}
+_clients: dict[tuple[str, int], Any] = {}
 _clients_lock = threading.Lock()
 
 
@@ -34,22 +41,94 @@ class GuardUnavailable(RuntimeError):
     """The guard could not be built (bad policy file, missing package...)."""
 
 
-def _get_client(policy_file: str) -> Any:
-    client = _clients.get(policy_file)
+def log_dir() -> Path:
+    """Where the guard's logs live: a folder in the Olano home, which is the
+    persisted data volume in the Docker image (not the container's /app)."""
+    from olano.config.home import get_olano_home
+
+    d = get_olano_home() / "controlzero"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _get_client(policy_file: str, retention_days: int = 30) -> Any:
+    key = (policy_file, retention_days)
+    client = _clients.get(key)
     if client is not None:
         return client
     with _clients_lock:
-        client = _clients.get(policy_file)
+        client = _clients.get(key)
         if client is None:
             from controlzero import Client
 
-            client = Client(policy_file=policy_file)
-            _clients[policy_file] = client
+            client = Client(
+                policy_file=policy_file,
+                log_path=str(log_dir() / "audit.log"),
+                log_retention=f"{retention_days} days",
+                log_compression="gz",
+                agent_name=TOOL_NAMESPACE,
+            )
+            _clients[key] = client
     return client
 
 
+_outcome_lock = threading.Lock()
+_last_prune: dict[str, str] = {}
+
+
+def _outcome_file(retention_days: int) -> Path:
+    """Today's outcomes file (UTC). Once a day, delete files past retention."""
+    folder = log_dir()
+    today = datetime.now(UTC).date()
+    key = str(folder)
+    if _last_prune.get(key) != today.isoformat():
+        _last_prune[key] = today.isoformat()
+        for old in folder.glob("outcomes-*.jsonl"):
+            try:
+                day = datetime.strptime(old.stem.removeprefix("outcomes-"), "%Y-%m-%d").date()
+            except ValueError:
+                continue
+            if (today - day).days >= retention_days:
+                old.unlink(missing_ok=True)
+    return folder / f"outcomes-{today.isoformat()}.jsonl"
+
+
+def record_outcome(
+    retention_days: int,
+    *,
+    agent: str,
+    tool: str,
+    mode: str,
+    outcome: str,
+    decision: str | None = None,
+    rule: str | None = None,
+    reason: str | None = None,
+) -> None:
+    """Append one line to outcomes.jsonl. Never raises: reporting must not
+    change whether a call runs (Control Zero's audit.log is the primary record)."""
+    try:
+        line = {
+            "ts": datetime.now(UTC).isoformat(),
+            "agent": agent,
+            "tool": tool,
+            "mode": mode,
+            "outcome": outcome,
+            "decision": decision,
+            "rule": rule,
+            "reason": reason,
+        }
+        text = json.dumps(line, ensure_ascii=False) + "\n"
+        with _outcome_lock:
+            # Written directly, not through `logging`, so no log-level setting
+            # in the host app can silence the record.
+            with open(_outcome_file(retention_days), "a", encoding="utf-8") as fh:
+                fh.write(text)
+    except Exception:
+        logger.exception("Could not write Control Zero outcome record")
+
+
 def reset_clients() -> None:
-    """Close and drop cached clients (tests, policy reloads)."""
+    """Close and drop cached clients and log files (tests, policy reloads)."""
     with _clients_lock:
         for c in _clients.values():
             try:
@@ -57,6 +136,7 @@ def reset_clients() -> None:
             except Exception:  # pragma: no cover
                 pass
         _clients.clear()
+        _last_prune.clear()
 
 
 # ── Turning raw args into labels ─────────────────────────────────────────────
@@ -160,33 +240,70 @@ def build_hook(settings: Any):
     )
     policy_file = str(settings.controlzero_policy_file)
     mode = str(settings.controlzero_mode)
+    retention = max(1, int(getattr(settings, "controlzero_log_retention_days", 30)))
 
     if mode not in ("watch", "enforce"):
         raise GuardUnavailable(f"controlzero_mode must be watch or enforce, got {mode!r}")
 
     async def on_tool_call(name: str, args: dict, config: Any, context: dict):
+        agent = str((context or {}).get("agent_name", "") or getattr(config, "name", "") or "")
         try:
             if not isinstance(args, dict):
                 raise TypeError(f"args is {type(args).__name__}, expected dict")
-            client = _get_client(policy_file)
-            ctx = {
-                "agent_id": str((context or {}).get("agent_name", "")),
-                **facts_for(name, args, frozen),
-            }
+            client = _get_client(policy_file, retention)
+            ctx = {"agent_id": agent, **facts_for(name, args, frozen)}
             decision = client.guard(TOOL_NAMESPACE, method=name, args=args, context=ctx)
             effect = getattr(decision, "effect", None)
+            rule = getattr(decision, "policy_id", None)
+            reason = getattr(decision, "reason", "")
             if effect == "allow":
+                record_outcome(
+                    retention,
+                    agent=agent,
+                    tool=name,
+                    mode=mode,
+                    outcome="allowed",
+                    decision=effect,
+                    rule=rule,
+                )
                 return args
             if effect not in ("deny", "warn"):
                 raise RuntimeError(f"unexpected effect {effect!r}")
-            reason = getattr(decision, "reason", "")
             if mode == "enforce" and effect == "deny":
                 logger.warning("Control Zero blocked %s: %s", name, reason)
+                record_outcome(
+                    retention,
+                    agent=agent,
+                    tool=name,
+                    mode=mode,
+                    outcome="blocked",
+                    decision=effect,
+                    rule=rule,
+                    reason=reason,
+                )
                 return None
             logger.warning("Control Zero would block %s (%s mode): %s", name, mode, reason)
+            record_outcome(
+                retention,
+                agent=agent,
+                tool=name,
+                mode=mode,
+                outcome="would_block",
+                decision=effect,
+                rule=rule,
+                reason=reason,
+            )
             return args
-        except Exception:
+        except Exception as exc:
             logger.exception("Control Zero check failed; blocking %s", name)
+            record_outcome(
+                retention,
+                agent=agent,
+                tool=name,
+                mode=mode,
+                outcome="error_blocked",
+                reason=f"{type(exc).__name__}: {exc}"[:300],
+            )
             return None
 
     on_tool_call.__module__ = __name__
@@ -209,7 +326,15 @@ def attach(hooks: Any, config: Any) -> Any:
         logger.exception("Control Zero guard misconfigured; blocking all tool calls")
 
         async def hook(name, args, config, context):  # type: ignore[misc]
-            return None
+            record_outcome(
+                30,
+                agent=str(getattr(config, "name", "") or ""),
+                tool=name,
+                mode="misconfigured",
+                outcome="error_blocked",
+                reason="Control Zero guard misconfigured",
+            )
+            return None  # noqa: RET501 - None means "block this call" to Olano
 
     hooks.on_tool_call.append(hook)
     return hooks

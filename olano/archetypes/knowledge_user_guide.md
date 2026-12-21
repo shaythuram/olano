@@ -4801,6 +4801,7 @@ security:
   controlzero_mode: watch        # watch | enforce
   controlzero_refund_cap: 50     # keep in step with the policy file
   controlzero_refund_currency: USD
+  controlzero_log_retention_days: 30
 ```
 
 No Control Zero account or API key is needed; the policy file is read locally.
@@ -4825,16 +4826,43 @@ every tool call, including harmless ones, until it is fixed.
 The guard runs after all other middleware hooks, so no hook can change a call
 after the guard approved it.
 
-#### The audit log
+#### Logs
 
-Decisions are written as JSON lines to `controlzero.log` in the working
-directory, rotated daily and kept for 30 days. Each line holds the tool, the
-decision, the rule that matched and a hash of the arguments, not the argument
-values themselves.
+The guard writes two files to a `controlzero` folder in the Olano home
+directory. In the Docker image that is the persisted data volume, so the logs
+survive restarts, container rebuilds and updates, and a backup of the data
+directory includes them. Each Olano install keeps its own logs; nothing leaves
+the machine unless you send it somewhere.
+
+| File | What it holds |
+|---|---|
+| `audit.log` | Control Zero's record of every decision: time, tool, `allow` or `deny`, the rule that matched and its reason, and a hash of the arguments. Hash-chained line to line. |
+| `outcomes-<date>.jsonl` | One file per day (UTC). What happened to each call: `allowed`, `blocked`, `would_block` (watch mode) or `error_blocked`, with the agent's name, the tool, the mode and the rule. |
+
+Neither file holds argument values, so emails, file ids and payment ids stay
+out of the logs. Both start a new file each day and keep
+`controlzero_log_retention_days` days (30 by default); older `audit.log` days are
+compressed. At roughly 1.5 KB of `audit.log` per tool call, 10,000 calls a day
+is about 15 MB a day before compression.
+
+Follow decisions as they happen with
+`controlzero tail -l <Olano home>/controlzero/audit.log`. To count outcomes
+(needs `jq`):
+
+```bash
+cd <Olano home>/controlzero
+jq -r .outcome outcomes-*.jsonl | sort | uniq -c                 # allowed / blocked / would_block
+jq -r 'select(.outcome!="allowed") | "\(.agent) \(.tool) \(.rule)"' outcomes-*.jsonl | sort | uniq -c
+```
+
+To keep history longer than the retention period, or to see it outside the
+server, send the files to a log store you already use, or connect the guard
+to a Control Zero account.
 
 Do not set `LOGURU_LEVEL` above `INFO` on a deployment that uses the guard:
-the audit log is written at `INFO`, and a higher level stops it being written
-while blocking carries on.
+`audit.log` is written at `INFO`, and a higher level stops it being written
+while blocking carries on. The outcome files are written directly and are not
+affected by any log-level setting.
 
 #### The refund cap and currencies
 
