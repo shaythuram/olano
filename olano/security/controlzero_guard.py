@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import sys
 import threading
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -35,6 +36,7 @@ TOOL_NAMESPACE = "olano"
 
 _clients: dict[tuple[str, int], Any] = {}
 _clients_lock = threading.Lock()
+_console_quieted = False
 
 
 class GuardUnavailable(RuntimeError):
@@ -51,6 +53,29 @@ def log_dir() -> Path:
     return d
 
 
+def _quiet_controlzero_console() -> None:
+    """Stop Control Zero's audit lines from also printing to the console.
+
+    The SDK writes each decision through loguru, whose default sink prints to
+    stderr, so every tool call would add a multi-kilobyte JSON line to Olano's
+    own output. Swap loguru's default sink for one that skips records from
+    ``controlzero`` and keeps everything else (other libraries use loguru too).
+    The audit file sink is separate and unaffected. If the default sink was
+    already replaced by someone else, leave their setup alone.
+    """
+    global _console_quieted
+    if _console_quieted:
+        return
+    _console_quieted = True
+    try:
+        from loguru import logger as _loguru
+
+        _loguru.remove(0)
+    except Exception:
+        return
+    _loguru.add(sys.stderr, filter=lambda record: not record["name"].startswith("controlzero"))
+
+
 def _get_client(policy_file: str, retention_days: int = 30) -> Any:
     key = (policy_file, retention_days)
     client = _clients.get(key)
@@ -61,6 +86,7 @@ def _get_client(policy_file: str, retention_days: int = 30) -> Any:
         if client is None:
             from controlzero import Client
 
+            _quiet_controlzero_console()
             client = Client(
                 policy_file=policy_file,
                 log_path=str(log_dir() / "audit.log"),

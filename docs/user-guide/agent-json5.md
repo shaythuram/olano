@@ -922,6 +922,12 @@ See [Privacy and security](feature-guides/privacy-and-security.md) for what each
 |---|---|---|---|
 | `profile` | `"safe"` \| `"developer"` \| `"production"` | `"developer"` | Preset that fills in the unset fields below. |
 | `trust_level` | integer 0–4 | `2` | `0` observer, `1` assistant, `2` collaborator, `3` autonomous, `4` developer. |
+| `controlzero_enabled` | boolean | `false` | Check every tool call against a Control Zero policy before it runs. See [Control Zero guard](feature-guides/control-zero-guard.md). |
+| `controlzero_policy_file` | string | `"controlzero.yaml"` | Path to the policy file. Keep it outside any agent workspace. |
+| `controlzero_mode` | `"watch"` \| `"enforce"` | `"watch"` | `watch` logs what would be blocked; `enforce` blocks it. |
+| `controlzero_refund_cap` | number | `50` | Largest refund the guard allows, in `controlzero_refund_currency`. |
+| `controlzero_refund_currency` | string | `"USD"` | The only currency PayPal refunds are allowed in. |
+| `controlzero_log_retention_days` | integer | `30` | Days of guard logs kept in the Olano home. |
 | `hitl_enabled` | boolean | `false` | Require human approval before risky actions. |
 | `hitl_shell` | boolean | `false` | Approve every shell command. |
 | `hitl_write_tools` | boolean | `false` | Approve every tool that changes something. |

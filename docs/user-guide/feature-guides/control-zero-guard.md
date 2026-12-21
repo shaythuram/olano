@@ -28,17 +28,21 @@ caught by the other.
 1. Install the extra: `uv add "olano[controlzero]"`.
 2. Copy `deploy/controlzero/controlzero.yaml` somewhere outside any agent
    workspace, so agents cannot edit it, and change it if you need to.
-3. In the agent's `config.yaml`:
+3. In the agent's `agent.json5`, under `security`:
 
-```yaml
-security:
-  controlzero_enabled: true
-  controlzero_policy_file: /etc/olano/controlzero.yaml
-  controlzero_mode: watch        # watch | enforce
-  controlzero_refund_cap: 50     # keep in step with the policy file
-  controlzero_refund_currency: USD
-  controlzero_log_retention_days: 30
+```json5
+security: {
+  controlzero_enabled: true,
+  controlzero_policy_file: "/etc/olano/controlzero.yaml",
+  controlzero_mode: "watch",          // "watch" | "enforce"
+  controlzero_refund_cap: 50,         // keep in step with the policy file
+  controlzero_refund_currency: "USD",
+  controlzero_log_retention_days: 30,
+},
 ```
+
+   Restart the agent. Each agent is switched on separately, and all of them
+   can point at the same policy file.
 
 No Control Zero account or API key is needed; the policy file is read locally.
 

@@ -4,6 +4,7 @@ fail-closed behaviour, hook ordering, and real Olano wiring."""
 from __future__ import annotations
 
 import logging
+import os
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -588,3 +589,41 @@ def test_old_outcome_files_are_pruned(cfg):
         p.write_text("{}\n")
     czg.record_outcome(30, agent="a", tool="t", mode="enforce", outcome="allowed")
     assert not old.exists() and recent.exists() and other.exists()
+
+
+def test_audit_lines_do_not_print_to_the_console(tmp_path):
+    """Run in a fresh process: the console sink is process-wide state."""
+    import subprocess
+    import sys
+    import textwrap
+
+    home = tmp_path / "home"
+    script = textwrap.dedent(
+        f"""
+        import asyncio
+        from types import SimpleNamespace
+        from loguru import logger
+        from olano.security import controlzero_guard as czg
+
+        sec = SimpleNamespace(
+            controlzero_policy_file={POLICY!r}, controlzero_mode="enforce",
+            controlzero_refund_cap=50.0, controlzero_refund_currency="USD",
+            controlzero_log_retention_days=30,
+        )
+        hook = czg.build_hook(sec)
+        asyncio.run(hook("sheets_delete_sheet", {{"sheet_name": "x"}}, None, {{}}))
+        asyncio.run(hook("read_file", {{"path": "a"}}, None, {{}}))
+        logger.warning("other-library-message")
+        czg.reset_clients()
+        """
+    )
+    env = {**os.environ, "OLANO_HOME": str(home)}
+    env.pop("LIONCLAW_HOME", None)
+    out = subprocess.run(
+        [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=120
+    )
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert '"decision"' not in out.stderr  # no audit JSON on the console
+    assert "other-library-message" in out.stderr  # other loguru users still print
+    audit = (home / "controlzero" / "audit.log").read_text()
+    assert audit.count('"decision"') == 2  # still in the audit file
